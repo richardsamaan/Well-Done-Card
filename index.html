@@ -27,9 +27,10 @@
 <!-- EmailJS (for sending the admin verification / reset codes) -->
 <script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js"></script>
 
-<!-- SheetJS (for the admin's Excel export). If this ever fails to load, swap for
-     https://cdn.sheetjs.com/xlsx-latest/package/dist/xlsx.full.min.js -->
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<!-- ExcelJS (for the admin's Excel export, including the embedded card/proof
+     photos in columns H and I — the free SheetJS build can't write images
+     into cells, which is why this app uses ExcelJS instead). -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js"></script>
 
 <!-- jsPDF (for the admin's card+proof PDF export) -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
@@ -1647,9 +1648,40 @@ function renderMyCardsList(){
       dlBtn.textContent = 'Download Card';
       dlBtn.addEventListener('click', ()=> downloadApprovedCard(d));
       card.querySelector('.sub-main').appendChild(dlBtn);
+
+      const delBtn = document.createElement('button');
+      delBtn.className = 'btn btn-danger sub-download';
+      delBtn.style.marginLeft = '8px';
+      delBtn.textContent = 'Delete';
+      delBtn.addEventListener('click', ()=> deleteMyCard(d, delBtn));
+      card.querySelector('.sub-main').appendChild(delBtn);
     }
     listEl.appendChild(card);
   });
+}
+
+// Lets a staff member delete one of their own approved cards (My Submissions
+// is already scoped to cards this staff member personally submitted, so
+// there's no separate ownership check needed beyond that). Its serial
+// number is retired, not reused or shifted onto later cards — same rule as
+// an admin deleting a card from the Reports tab — so anything already
+// downloaded or printed keeps matching.
+async function deleteMyCard(d, btn){
+  const serialNote = d.serialX != null ? ` (Serial ${d.serialX}/${d.serialY})` : "";
+  const confirmed = confirm(`Delete this approved Well Done card for ${d.employeeName||d.employeeId} on ${formatDate(d.date)}${serialNote}?\n\n"${d.achievement||""}"\n\nThis cannot be undone, and this card will no longer count in Reports, Excel exports or Winners.`);
+  if(!confirmed) return;
+  btn.disabled = true;
+  btn.textContent = "Deleting...";
+  try{
+    await db.collection('cards').doc(d.id).delete();
+    myCardsCache = myCardsCache.filter(c => c.id !== d.id);
+    renderMyCardsList();
+  }catch(e){
+    console.error(e);
+    alert("Could not delete this card — " + (e && e.message ? e.message : "please check your connection and try again."));
+    btn.disabled = false;
+    btn.textContent = "Delete";
+  }
 }
 
 document.querySelectorAll('#myCardsStatusToggle button').forEach(btn=>{
@@ -2297,7 +2329,7 @@ document.getElementById('generateReportBtn').addEventListener('click', async ()=
     });
   }catch(e){
     console.error(e);
-    errEl.textContent = "Could not load the report. Please try again.";
+    errEl.textContent = "Could not load the report — " + (e && e.message ? e.message : "please try again.");
     resultsEl.innerHTML = "";
   }
 });
@@ -2317,14 +2349,19 @@ document.getElementById('exportExcelBtn').addEventListener('click', async ()=>{
     await exportCardsToExcel(from, to);
   }catch(e){
     console.error(e);
-    errEl.textContent = "Could not generate the Excel file. Please try again.";
+    errEl.textContent = "Could not generate the Excel file — " + (e && e.message ? e.message : "please try again.");
   }
   btn.disabled = false;
   btn.textContent = "Export to Excel";
 });
 
 // Builds one workbook covering [from, to], one sheet per calendar month,
-// with a Serial No column that restarts at 1 for every month.
+// with a Serial No column that restarts at 1 for every month. Columns H and
+// I embed, for every row, a picture of that card's rendered Well Done Card
+// and its first proof photo — re-rendered on demand from the shared card
+// template the same way the Card+Proof PDF does, rather than stored
+// separately. Uses ExcelJS (not SheetJS) because the free SheetJS build
+// can't write images into cells.
 async function exportCardsToExcel(from, to){
   const snap = await db.collection('cards')
     .where('date', '>=', from)
@@ -2345,7 +2382,9 @@ async function exportCardsToExcel(from, to){
       achievement: d.achievement || "",
       issuedByName: d.issuedByStaffName || "",
       issuedById: d.issuedByStaffId || "",
-      serialX: (typeof d.serialX === 'number') ? d.serialX : null
+      serialX: (typeof d.serialX === 'number') ? d.serialX : null,
+      serialY: (typeof d.serialY === 'number') ? d.serialY : null,
+      raw: d // kept so we can re-render the card image and read its proof photo(s)
     });
   });
 
@@ -2364,48 +2403,161 @@ async function exportCardsToExcel(from, to){
   });
 
   const monthNames = ["January","February","March","April","May","June","July","August","September","October","November","December"];
-  const wb = XLSX.utils.book_new();
+  const wb = new ExcelJS.Workbook();
   const usedSheetNames = new Set();
 
-  Object.keys(byMonth).sort().forEach(monthKey=>{
-    const list = byMonth[monthKey];
-    const [year, monthNum] = monthKey.split('-');
-    // Serial numbers are per employee per month (each employee's own count,
-    // resetting every month), so group each employee's cards together and
-    // order them by their own serial — otherwise interleaved serials from
-    // different employees in one flat list would read as out of order.
-    // Cards saved before this feature existed have no serial and sort last by date.
-    list.sort((a,b)=>{
-      const nameA = a.employeeName || a.employeeId || "";
-      const nameB = b.employeeName || b.employeeId || "";
-      if(nameA !== nameB) return nameA.localeCompare(nameB);
-      if(a.serialX != null && b.serialX != null) return a.serialX - b.serialX;
-      if(a.serialX != null) return -1;
-      if(b.serialX != null) return 1;
-      return a.date.localeCompare(b.date);
-    });
-    const sheetRows = list.map(c=>({
-      "Serial No": c.serialX != null ? `${c.serialX}/${parseInt(monthNum,10)}` : "—",
-      "Date": formatDate(c.date),
-      "Employee ID": c.employeeId,
-      "Employee Name": c.employeeName,
-      "Position": c.position,
-      "Well Done For": c.achievement,
-      "Issued By": c.issuedByName
-    }));
-    const ws = XLSX.utils.json_to_sheet(sheetRows);
-    // Excel sheet names: max 31 chars, must be unique within the workbook.
-    let sheetName = `${monthNames[parseInt(monthNum,10)-1]} ${year}`.slice(0,31);
-    let suffix = 2;
-    while(usedSheetNames.has(sheetName)){
-      sheetName = `${monthNames[parseInt(monthNum,10)-1]} ${year} (${suffix})`.slice(0,31);
-      suffix++;
-    }
-    usedSheetNames.add(sheetName);
-    XLSX.utils.book_append_sheet(wb, ws, sheetName);
-  });
+  // The card template (.frame) lives inside #generatorContent, which is only
+  // visible while a staff member is logged in — an admin exporting this from
+  // the Admin panel usually has no staff session open, so that container
+  // sits at display:none and html2canvas can't capture it (0×0, throws).
+  // Force it on-screen-but-off-canvas for the whole export if it's hidden,
+  // then restore it exactly afterward (see the same technique in
+  // generateCardProofPdf above).
+  const generatorEl = document.getElementById('generatorContent');
+  const wasHidden = window.getComputedStyle(generatorEl).display === 'none';
+  const prevDisplay = generatorEl.style.display;
+  const prevPosition = generatorEl.style.position;
+  const prevLeft = generatorEl.style.left;
+  const prevTop = generatorEl.style.top;
+  if(wasHidden){
+    generatorEl.style.display = 'block';
+    generatorEl.style.position = 'fixed';
+    generatorEl.style.left = '-9999px';
+    generatorEl.style.top = '0';
+  }
 
-  XLSX.writeFile(wb, `WellDone_Cards_${from}_to_${to}.xlsx`);
+  const exportBtn = document.getElementById('exportExcelBtn');
+  const totalCount = cards.length;
+  let doneCount = 0;
+
+  try{
+    const monthKeys = Object.keys(byMonth).sort();
+    for(const monthKey of monthKeys){
+      const list = byMonth[monthKey];
+      const [year, monthNum] = monthKey.split('-');
+      // Serial numbers are per employee per month (each employee's own count,
+      // resetting every month), so group each employee's cards together and
+      // order them by their own serial — otherwise interleaved serials from
+      // different employees in one flat list would read as out of order.
+      // Cards saved before this feature existed have no serial and sort last by date.
+      list.sort((a,b)=>{
+        const nameA = a.employeeName || a.employeeId || "";
+        const nameB = b.employeeName || b.employeeId || "";
+        if(nameA !== nameB) return nameA.localeCompare(nameB);
+        if(a.serialX != null && b.serialX != null) return a.serialX - b.serialX;
+        if(a.serialX != null) return -1;
+        if(b.serialX != null) return 1;
+        return a.date.localeCompare(b.date);
+      });
+
+      // Excel sheet names: max 31 chars, must be unique within the workbook.
+      let sheetName = `${monthNames[parseInt(monthNum,10)-1]} ${year}`.slice(0,31);
+      let suffix = 2;
+      while(usedSheetNames.has(sheetName)){
+        sheetName = `${monthNames[parseInt(monthNum,10)-1]} ${year} (${suffix})`.slice(0,31);
+        suffix++;
+      }
+      usedSheetNames.add(sheetName);
+
+      const ws = wb.addWorksheet(sheetName);
+      ws.columns = [
+        { header: "Serial No", key: "serial", width: 12 },
+        { header: "Date", key: "date", width: 14 },
+        { header: "Employee ID", key: "empId", width: 14 },
+        { header: "Employee Name", key: "empName", width: 22 },
+        { header: "Position", key: "position", width: 18 },
+        { header: "Well Done For", key: "achievement", width: 40 },
+        { header: "Issued By", key: "issuedBy", width: 20 },
+        { header: "Well Done Card", key: "cardImg", width: 20 },
+        { header: "Proof Photo", key: "proofImg", width: 20 }
+      ];
+      ws.getRow(1).font = { bold: true };
+
+      for(const c of list){
+        doneCount++;
+        if(exportBtn) exportBtn.textContent = `Generating... (${doneCount}/${totalCount})`;
+
+        const row = ws.addRow({
+          serial: c.serialX != null ? `${c.serialX}/${parseInt(monthNum,10)}` : "—",
+          date: formatDate(c.date),
+          empId: c.employeeId,
+          empName: c.employeeName,
+          position: c.position,
+          achievement: c.achievement,
+          issuedBy: c.issuedByName
+        });
+        const rowNumber = row.number;
+        row.height = 96;
+        row.alignment = { vertical: 'middle', wrapText: true };
+
+        // --- Column H: re-render this card's template and embed it as an image ---
+        try{
+          pvName.textContent = c.employeeName || "";
+          pvId.textContent = c.employeeId || "";
+          pvDate.textContent = formatDate(c.date);
+          const lines = wrapText(c.achievement || "", 6);
+          for(let k=0;k<pvLines.length;k++){
+            if(lines[k]){ pvLines[k].textContent = lines[k]; pvLines[k].style.display = ""; }
+            else { pvLines[k].textContent = ""; pvLines[k].style.display = "none"; }
+          }
+          document.getElementById('pvSerial').textContent = c.serialX != null ? `${c.serialX}/${c.serialY}` : "";
+          await new Promise(r => setTimeout(r, 30));
+          const frame = document.querySelector('.frame');
+          const cardCanvas = await html2canvas(frame, { scale:1.5, backgroundColor:null, useCORS:true });
+          const cardDataUrl = cardCanvas.toDataURL('image/png');
+          const cardImgId = wb.addImage({ base64: cardDataUrl, extension: 'png' });
+          ws.addImage(cardImgId, {
+            tl: { col: 7, row: rowNumber - 1 },
+            ext: { width: 120, height: 120 }
+          });
+        }catch(e){
+          console.error(e);
+          ws.getCell(rowNumber, 8).value = "Could not render card image";
+        }
+
+        // --- Column I: first proof photo, with a note if there are more ---
+        const proofs = getProofList(c.raw);
+        if(proofs.length){
+          try{
+            const first = proofs[0];
+            const ext = first.dataUrl.indexOf('image/png') !== -1 ? 'png' : 'jpeg';
+            const proofImgId = wb.addImage({ base64: first.dataUrl, extension: ext });
+            ws.addImage(proofImgId, {
+              tl: { col: 8, row: rowNumber - 1 },
+              ext: { width: 120, height: 120 }
+            });
+            if(proofs.length > 1){
+              ws.getCell(rowNumber, 9).note = `+${proofs.length - 1} more proof photo(s) attached — open the app to view all of them.`;
+            }
+          }catch(e){
+            console.error(e);
+            ws.getCell(rowNumber, 9).value = "Could not render proof photo";
+          }
+        } else {
+          ws.getCell(rowNumber, 9).value = "No proof photo";
+        }
+      }
+    }
+  } finally {
+    if(wasHidden){
+      generatorEl.style.display = prevDisplay;
+      generatorEl.style.position = prevPosition;
+      generatorEl.style.left = prevLeft;
+      generatorEl.style.top = prevTop;
+    }
+    updatePreview(); // restore the live card preview back to whatever the form shows
+  }
+
+  const buffer = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `WellDone_Cards_${from}_to_${to}.xlsx`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }
 
 // =============================================================================
@@ -2432,7 +2584,7 @@ document.getElementById('exportPdfBtn').addEventListener('click', async ()=>{
     });
   }catch(e){
     console.error(e);
-    errEl.textContent = "Could not generate the PDF. Please check your connection and try again.";
+    errEl.textContent = "Could not generate the PDF — " + (e && e.message ? e.message : "please check your connection and try again.");
   }
   btn.disabled = false;
   btn.textContent = "Export Card + Proof PDF";
@@ -2512,55 +2664,86 @@ async function generateCardProofPdf({ matchFn, titleName, titleId, from, to }){
   const pageW = pdf.internal.pageSize.getWidth();
   const pageH = pdf.internal.pageSize.getHeight();
 
-  for(let i=0;i<cards.length;i++){
-    const c = cards[i];
-    if(i > 0) pdf.addPage();
+  // The card template (.frame) lives inside #generatorContent, which is only
+  // visible while a staff member is logged in — an admin exporting this PDF
+  // from the Admin panel usually has no staff session open, so that
+  // container sits at display:none. html2canvas can't capture an element
+  // that's hidden this way (it measures as 0×0 and throws), so if it's
+  // currently hidden we temporarily force it on-screen-but-off-canvas for
+  // the capture, then put it back exactly as it was, even if something
+  // fails. If a staff member is actively looking at it (it's already
+  // visible), we leave it alone so their own screen doesn't flicker.
+  const generatorEl = document.getElementById('generatorContent');
+  const wasHidden = window.getComputedStyle(generatorEl).display === 'none';
+  const prevDisplay = generatorEl.style.display;
+  const prevPosition = generatorEl.style.position;
+  const prevLeft = generatorEl.style.left;
+  const prevTop = generatorEl.style.top;
+  if(wasHidden){
+    generatorEl.style.display = 'block';
+    generatorEl.style.position = 'fixed';
+    generatorEl.style.left = '-9999px';
+    generatorEl.style.top = '0';
+  }
 
-    pdf.setFontSize(14);
-    pdf.setTextColor(40,40,40);
-    pdf.text(`${staffName}  (${employeeId})`, 30, 30);
-    pdf.setFontSize(10);
-    pdf.setTextColor(120,120,120);
-    const serialNote = c.serialX != null ? `   •   Serial ${c.serialX}/${c.serialY}` : "";
-    pdf.text(`Period: ${from} to ${to}   •   Card ${i+1} of ${cards.length}   •   ${formatDate(c.date)}${serialNote}`, 30, 46);
+  try{
+    for(let i=0;i<cards.length;i++){
+      const c = cards[i];
+      if(i > 0) pdf.addPage();
 
-    // Re-render the shared card template from this stored record, then capture it.
-    pvName.textContent = c.employeeName || "";
-    pvId.textContent = c.employeeId || "";
-    pvDate.textContent = formatDate(c.date);
-    const lines = wrapText(c.achievement || "", 6);
-    for(let k=0;k<pvLines.length;k++){
-      if(lines[k]){ pvLines[k].textContent = lines[k]; pvLines[k].style.display = ""; }
-      else { pvLines[k].textContent = ""; pvLines[k].style.display = "none"; }
-    }
-    document.getElementById('pvSerial').textContent = c.serialX != null ? `${c.serialX}/${c.serialY}` : "";
-    await new Promise(r => setTimeout(r, 30));
-    const frame = document.querySelector('.frame');
-    const cardCanvas = await html2canvas(frame, { scale:2, backgroundColor:null, useCORS:true });
-    const cardDataUrl = cardCanvas.toDataURL('image/png');
+      pdf.setFontSize(14);
+      pdf.setTextColor(40,40,40);
+      pdf.text(`${staffName}  (${employeeId})`, 30, 30);
+      pdf.setFontSize(10);
+      pdf.setTextColor(120,120,120);
+      const serialNote = c.serialX != null ? `   •   Serial ${c.serialX}/${c.serialY}` : "";
+      pdf.text(`Period: ${from} to ${to}   •   Card ${i+1} of ${cards.length}   •   ${formatDate(c.date)}${serialNote}`, 30, 46);
 
-    const boxTop = 65;
-    const boxH = pageH - boxTop - 30;
-    const colW = (pageW - 90) / 2;
-
-    const cardSide = Math.min(colW, boxH);
-    pdf.addImage(cardDataUrl, 'PNG', 30, boxTop, cardSide, cardSide);
-
-    const proofX = 30 + colW + 30;
-    const proofs = getProofList(c);
-    if(proofs.length){
-      try{
-        addImageGrid(pdf, proofs, proofX, boxTop, colW, boxH);
-      }catch(e){
-        console.error(e);
-        pdf.setFontSize(11);
-        pdf.setTextColor(180,60,60);
-        pdf.text("Proof photo(s) could not be loaded for this PDF.", proofX, boxTop + 20);
+      // Re-render the shared card template from this stored record, then capture it.
+      pvName.textContent = c.employeeName || "";
+      pvId.textContent = c.employeeId || "";
+      pvDate.textContent = formatDate(c.date);
+      const lines = wrapText(c.achievement || "", 6);
+      for(let k=0;k<pvLines.length;k++){
+        if(lines[k]){ pvLines[k].textContent = lines[k]; pvLines[k].style.display = ""; }
+        else { pvLines[k].textContent = ""; pvLines[k].style.display = "none"; }
       }
-    } else {
-      pdf.setFontSize(11);
-      pdf.setTextColor(150,150,150);
-      pdf.text("No proof photo on file for this card.", proofX, boxTop + 20);
+      document.getElementById('pvSerial').textContent = c.serialX != null ? `${c.serialX}/${c.serialY}` : "";
+      await new Promise(r => setTimeout(r, 30));
+      const frame = document.querySelector('.frame');
+      const cardCanvas = await html2canvas(frame, { scale:2, backgroundColor:null, useCORS:true });
+      const cardDataUrl = cardCanvas.toDataURL('image/png');
+
+      const boxTop = 65;
+      const boxH = pageH - boxTop - 30;
+      const colW = (pageW - 90) / 2;
+
+      const cardSide = Math.min(colW, boxH);
+      pdf.addImage(cardDataUrl, 'PNG', 30, boxTop, cardSide, cardSide);
+
+      const proofX = 30 + colW + 30;
+      const proofs = getProofList(c);
+      if(proofs.length){
+        try{
+          addImageGrid(pdf, proofs, proofX, boxTop, colW, boxH);
+        }catch(e){
+          console.error(e);
+          pdf.setFontSize(11);
+          pdf.setTextColor(180,60,60);
+          pdf.text("Proof photo(s) could not be loaded for this PDF.", proofX, boxTop + 20);
+        }
+      } else {
+        pdf.setFontSize(11);
+        pdf.setTextColor(150,150,150);
+        pdf.text("No proof photo on file for this card.", proofX, boxTop + 20);
+      }
+    }
+  } finally {
+    if(wasHidden){
+      generatorEl.style.display = prevDisplay;
+      generatorEl.style.position = prevPosition;
+      generatorEl.style.left = prevLeft;
+      generatorEl.style.top = prevTop;
     }
   }
 
@@ -2689,7 +2872,7 @@ document.getElementById('exportProofsPdfBtn').addEventListener('click', async ()
     });
   }catch(e){
     console.error(e);
-    errEl.textContent = "Could not generate the PDF. Please check your connection and try again.";
+    errEl.textContent = "Could not generate the PDF — " + (e && e.message ? e.message : "please check your connection and try again.");
   }
   btn.disabled = false;
   btn.textContent = "Export Proofs PDF";
@@ -2813,7 +2996,7 @@ document.getElementById('myProofPdfBtn').addEventListener('click', async ()=>{
       });
     }catch(e){
       console.error(e);
-      errEl.textContent = "Could not generate the PDF. Please check your connection and try again.";
+      errEl.textContent = "Could not generate the PDF — " + (e && e.message ? e.message : "please check your connection and try again.");
     }
     btn.disabled = false;
     btn.textContent = "Export Proof Only PDF";
@@ -2829,7 +3012,7 @@ document.getElementById('myProofPdfBtn').addEventListener('click', async ()=>{
       });
     }catch(e){
       console.error(e);
-      errEl.textContent = "Could not generate the PDF. Please check your connection and try again.";
+      errEl.textContent = "Could not generate the PDF — " + (e && e.message ? e.message : "please check your connection and try again.");
     }
     btn.disabled = false;
     btn.textContent = "Export Proof + Card PDF";
